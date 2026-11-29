@@ -34,6 +34,7 @@ After that, the actual payload data bytes follow.
 """
 
 import struct
+import time
 import logging
 import zlib
 import uuid
@@ -57,6 +58,10 @@ FLAGS_ITEMSTREAMRESULT = 1 << 4
 FLAGS_KEEPSERIALIZED = 1 << 5
 FLAGS_CORR_ID = 1 << 6
 
+# annotation id carrying the remaining time in seconds until the call's deadline
+# (a relative duration measured by the sender, not an absolute cross-host timestamp)
+ANN_DEADLINE = "DEAD"
+
 # wire protocol version. Note that if this gets updated, Pyrolite might need an update too.
 PROTOCOL_VERSION = 502
 _magic_number = 0x4dc5
@@ -67,6 +72,22 @@ _protocol_version_bytes = PROTOCOL_VERSION.to_bytes(2, "big")
 _empty_correlation_id = b"\0" * 16
 
 
+def encode_deadline(remaining):
+    """Encode a remaining-time duration (in seconds) into an annotation chunk value."""
+    return struct.pack("!d", float(remaining))
+
+
+def decode_deadline(data):
+    """Decode a remaining-time duration (in seconds) from an annotation chunk, or None if invalid."""
+    try:
+        if len(data) != 8:
+            return None
+        remaining = struct.unpack("!d", data)[0]
+    except struct.error:
+        return None
+    return remaining if remaining > 0 else None
+
+
 class SendingMessage:
     """Wire protocol message that will be sent."""
 
@@ -74,7 +95,13 @@ class SendingMessage:
         self.type = msgtype
         self.seq = seq
         self.serializer_id = serializer_id
-        annotations = annotations or {}
+        annotations = dict(annotations or {})
+        if current_context.deadline and ANN_DEADLINE not in annotations:
+            # propagate the remaining time of the current call as a relative
+            # duration, so we don't depend on synchronized clocks across hosts
+            remaining = current_context.deadline - time.monotonic()
+            if remaining > 0:
+                annotations[ANN_DEADLINE] = encode_deadline(remaining)
         annotations_size = sum(8 + len(v) for v in annotations.values())
         flags &= ~FLAGS_COMPRESSED
         if config.COMPRESSION and len(payload) > 100:

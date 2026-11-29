@@ -29,6 +29,19 @@ class TimeoutError(CommunicationError):
     """
     A call could not be completed within the set timeout period,
     or the network caused a timeout.
+
+    This means the request (or part of the connection setup) was already sent
+    onto the network but no timely acknowledgement or reply was received,
+    so it is unknown whether the remote side received or processed it.
+    """
+    pass
+
+
+class CallTimeoutError(CommunicationError):
+    """
+    The deadline of the current call was reached while the call was still
+    waiting locally. The request has not been sent to the remote side yet,
+    so no remote work was started. This error is not retried.
     """
     pass
 

@@ -465,6 +465,55 @@ You can also do this on a pre-proxy basis by setting the max retries property on
 Be careful to use when remote functions have a side effect (e.g.: calling twice results in error)!
 See the `autoretry example <https://github.com/irmen/Pyro5/tree/master/examples/autoretry>`_ for more details.
 
+
+.. index:: deadlines
+
+Call deadlines and nested call propagation
+------------------------------------------
+A timeout only bounds a single socket operation. When object ``A`` (running in a server)
+issues an RPC to object ``B`` to handle an inbound request, you normally want the *whole*
+call chain--including the nested call, any reconnect or retry, and waiting for the reply--to
+be bounded by the original caller's remaining time rather than by a fresh per-hop timeout.
+
+You can give the calls on a thread an explicit *deadline* via the call context. It is set as
+a relative amount of seconds and applies to every outbound call made on that thread::
+
+    from Pyro5.api import current_context
+
+    current_context.set_deadline(2.0)     # all calls on this thread must finish within 2 seconds
+    proxy.work()
+    current_context.set_deadline(None)    # clear the deadline again
+
+For each network operation Pyro uses the *shortest* of the proxy's own ``_pyroTimeout`` and
+the remaining time on the active deadline. A deadline therefore never extends a call beyond
+the configured timeout, but it can cut it shorter. The remaining budget is propagated to the
+next hop through a protocol annotation, so a nested server-to-server call is automatically
+constrained by the original request. Reconnects and retries share the same budget: the clock
+is not restarted when a connection is re-established or a call is retried.
+
+Two distinct errors let you tell apart where the time ran out:
+
+- :class:`Pyro5.errors.CallTimeoutError`: the deadline was already reached while still waiting
+  locally. The request has **not** been sent, so no remote work was started, and the call is
+  not retried.
+- :class:`Pyro5.errors.TimeoutError`: the request had already been sent onto the network but no
+  acknowledgement or reply arrived in time. It is unknown whether the remote side processed it.
+
+You can inspect the remaining budget from within a remote method (for instance to short-circuit
+work that can no longer finish in time)::
+
+    from Pyro5.api import current_context
+
+    remaining = current_context.remaining()   # seconds left, or None if there is no deadline
+
+Requests without a deadline, and calls from older clients that don't propagate one, keep using
+their own configured timeouts unchanged. A propagated deadline is cleared again as soon as the
+inbound request finishes, so it can never leak into the next request handled by the same worker
+thread (including after a cancellation or an exception). If the deadline temporarily tightened
+the server-side socket timeout, that timeout is restored to its configured default when the
+request finishes, so the next request on the reused connection is governed by its own timeout
+again.
+
 .. index::
     double: reconnecting; automatic
 

@@ -9,6 +9,7 @@ import sys
 import uuid
 import time
 import socket
+import contextlib
 import collections
 import threading
 import logging
@@ -374,6 +375,31 @@ class Daemon(object):
         """
         return "hello"
 
+    @staticmethod
+    def __apply_deadline(conn, annotations):
+        """
+        Adopt the deadline propagated by the caller (if any) and tighten the
+        socket timeout to the remaining time of that deadline. The annotation
+        carries the sender's remaining budget as a relative duration, so the
+        deadline is re-based onto the local monotonic clock and clock
+        differences between machines don't matter. Returns the socket timeout
+        that was in effect before the deadline tightened it, so it can be
+        restored when the request finishes.
+        """
+        original_timeout = conn.timeout
+        raw_deadline = annotations.get(protocol.ANN_DEADLINE) if annotations else None
+        if raw_deadline is None:
+            current_context.adopt_deadline(0.0)
+            return original_timeout
+        remaining = protocol.decode_deadline(raw_deadline)
+        if remaining is None:
+            current_context.adopt_deadline(0.0)
+            return original_timeout
+        current_context.adopt_deadline(time.monotonic() + remaining)
+        if original_timeout is None or remaining < original_timeout:
+            conn.timeout = remaining
+        return original_timeout
+
     def clientDisconnect(self, conn):
         """
         Override this to handle a client disconnect.
@@ -392,7 +418,15 @@ class Daemon(object):
         request_serializer_id = serializers.MarshalSerializer.serializer_id
         wasBatched = False
         isCallback = False
+        timeout_not_captured = object()
+        original_timeout = timeout_not_captured
         try:
+            # every inbound request starts with a clean context so deadlines and
+            # other request-scoped values can never leak from a previous request.
+            # adopt_deadline(0) ensures even a manually set deadline is dropped:
+            # the inbound request's own annotation is the sole source of the budget.
+            current_context.reset()
+            current_context.adopt_deadline(0.0)
             msg = protocol.recv_stub(conn, [protocol.MSG_INVOKE, protocol.MSG_PING])
         except errors.CommunicationError as x:
             # we couldn't even get data from the client, this is an immediate error
@@ -406,6 +440,7 @@ class Daemon(object):
                 current_context.correlation_id = uuid.UUID(bytes=msg.corr_id)
             else:
                 current_context.correlation_id = uuid.uuid4()
+            original_timeout = self.__apply_deadline(conn, msg.annotations)
             if config.LOGWIRE:
                 protocol.log_wiredata(log, "daemon wiredata received", msg)
             if msg.type == protocol.MSG_PING:
@@ -523,6 +558,16 @@ class Daemon(object):
                         self._sendExceptionResponse(conn, request_seq, request_serializer_id, xv, tblines)
             if isCallback or isinstance(xv, (errors.CommunicationError, errors.SecurityError)):
                 raise  # re-raise if flagged as callback, communication or security error.
+        finally:
+            # don't leak this request's deadline (or any other context value) into
+            # whatever the worker thread handles next, including cancellation/errors
+            current_context.reset()
+            # restore the socket timeout in case the propagated deadline tightened it,
+            # so the next request on this reused connection (or an old client without
+            # a deadline annotation) is governed by its own configured timeout again
+            if original_timeout is not timeout_not_captured:
+                with contextlib.suppress(OSError):
+                    conn.timeout = original_timeout
 
     def _clientDisconnect(self, conn):
         with self._disconnect_lock:

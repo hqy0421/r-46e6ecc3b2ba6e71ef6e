@@ -54,7 +54,7 @@ class Proxy(object):
     __pyroAttributes = frozenset(
         ["__getnewargs__", "__getnewargs_ex__", "__getinitargs__", "_pyroConnection", "_pyroUri",
          "_pyroOneway", "_pyroMethods", "_pyroAttrs", "_pyroTimeout", "_pyroSeq", "_pyroLocalSocket",
-         "_pyroRawWireResponse", "_pyroHandshake", "_pyroMaxRetries", "_pyroSerializer",
+         "_pyroRawWireResponse", "_pyroHandshake", "_pyroMaxRetries", "_pyroSerializer", "_pyroNestedCall",
          "_Proxy__pyroTimeout", "_Proxy__pyroOwnerThread"])
 
     def __init__(self, uri, connected_socket=None):
@@ -76,6 +76,7 @@ class Proxy(object):
         self._pyroMaxRetries = config.MAX_RETRIES
         self.__pyroTimeout = config.COMMTIMEOUT
         self.__pyroOwnerThread = get_ident()     # the thread that owns this proxy
+        self._pyroNestedCall = False  # whether the current outbound call is nested inside an inbound server call
         if config.SERIALIZER not in serializers.serializers:
             raise ValueError("unknown serializer configured")
         # note: we're not clearing the client annotations dict here.
@@ -143,6 +144,7 @@ class Proxy(object):
         self._pyroLocalSocket = None
         self._pyroSeq = 0
         self._pyroRawWireResponse = False
+        self._pyroNestedCall = False
         self.__pyroOwnerThread = get_ident()
 
     def __copy__(self):
@@ -219,16 +221,48 @@ class Proxy(object):
     def __pyroSetTimeout(self, timeout):
         self.__pyroTimeout = timeout
         if self._pyroConnection is not None:
-            self._pyroConnection.timeout = timeout
+            self._pyroConnection.timeout = self.__effective_timeout()
 
     _pyroTimeout = property(__pyroGetTimeout, __pyroSetTimeout, doc="""
         The timeout in seconds for calls on this proxy. Defaults to ``None``.
         If the timeout expires before the remote method call returns,
         Pyro will raise a :exc:`Pyro5.errors.TimeoutError`""")
 
+    def __effective_timeout(self):
+        """
+        The socket timeout to apply for the next network operation:
+        the shortest of this proxy's own configured timeout and the
+        remaining time of the deadline propagated by the current call.
+        """
+        return current_context.effective_timeout(self.__pyroTimeout)
+
+    def __begin_request(self):
+        """
+        Start a new outbound request. The outermost call on a thread (depth 0)
+        is an independent request: it clears any request-scoped state left over
+        from a previous call, cancellation or exception. Nested and re-entrant
+        calls (connection setup, metadata lookup, server-side forwarded calls)
+        keep the active deadline so the whole chain shares one budget.
+        Raises CallTimeoutError if the active deadline has already been reached.
+        """
+        self._pyroNestedCall = current_context.call_depth > 0
+        if not self._pyroNestedCall:
+            current_context.reset()
+        current_context.call_depth += 1
+        current_context.remaining()  # raises CallTimeoutError if the deadline is already reached
+
+    def __end_request(self):
+        """Match a __begin_request. Only the outermost call owns and clears the context."""
+        current_context.call_depth = max(0, current_context.call_depth - 1)
+        if current_context.call_depth == 0:
+            # an independent request owns its context: never leave its deadline
+            # (or any other request-scoped value) behind for a later request
+            current_context.reset()
+
     def _pyroInvoke(self, methodname, vargs, kwargs, flags=0, objectId=None):
         """perform the remote method call communication"""
         self.__check_owner()
+        self.__begin_request()
         current_context.response_annotations = {}
         if self._pyroConnection is None:
             self.__pyroCreateConnection()
@@ -247,7 +281,13 @@ class Proxy(object):
         msg = protocol.SendingMessage(protocol.MSG_INVOKE, flags, self._pyroSeq, serializer.serializer_id, data, annotations=annotations)
         if config.LOGWIRE:
             protocol.log_wiredata(log, "proxy wiredata sending", msg)
+        # don't start new remote work if the deadline has already been reached
+        current_context.remaining()
+        effective_timeout = self.__effective_timeout()
         try:
+            if self._pyroConnection.timeout != effective_timeout:
+                self._pyroConnection.timeout = effective_timeout
+            current_context.send_time = time.monotonic()
             self._pyroConnection.send(msg.data)
             del msg  # invite GC to collect the object, don't wait for out-of-scope
             if flags & protocol.FLAGS_ONEWAY:
@@ -278,6 +318,24 @@ class Proxy(object):
                         del data
                 else:
                     return data
+        except errors.TimeoutError:
+            if current_context.send_time and current_context.deadline and \
+                    time.monotonic() >= current_context.deadline:
+                # the request was already sent but the remaining budget ran out
+                # before an acknowledgement/reply came in; mark it as unacknowledged
+                self._pyroRelease()
+                raise errors.TimeoutError("receiving: deadline reached, request sent but no acknowledgement received")
+            self._pyroRelease()
+            raise
+        except errors.CallTimeoutError:
+            if current_context.send_time:
+                # the request was already on the wire when the budget ran out,
+                # so report an unacknowledged timeout rather than a local one
+                self._pyroRelease()
+                raise errors.TimeoutError("receiving: deadline reached, request sent but no acknowledgement received")
+            # deadline reached before anything was sent: no remote work was started
+            self._pyroRelease()
+            raise
         except (errors.CommunicationError, KeyboardInterrupt):
             # Communication error during read. To avoid corrupt transfers, we close the connection.
             # Otherwise we might receive the previous reply as a result of a new method call!
@@ -287,6 +345,8 @@ class Proxy(object):
             # be reusing the proxy object after catching the exception...
             self._pyroRelease()
             raise
+        finally:
+            self.__end_request()
 
     def __pyroCheckSequence(self, seq):
         if seq != self._pyroSeq:
@@ -304,6 +364,9 @@ class Proxy(object):
             try:
                 if self._pyroConnection is not None:
                     return False  # already connected
+                # reconnects happen within the same call budget: don't restart the clock
+                current_context.remaining()
+                connect_timeout = current_context.effective_timeout(self.__pyroTimeout)
                 if config.SSL:
                     sslContext = socketutil.get_ssl_context(clientcert=config.SSL_CLIENTCERT,
                                                             clientkey=config.SSL_CLIENTKEY,
@@ -313,7 +376,7 @@ class Proxy(object):
                     sslContext = None
                 sock = socketutil.create_socket(connect=connect_location,
                                                 reuseaddr=config.SOCK_REUSE,
-                                                timeout=self.__pyroTimeout,
+                                                timeout=connect_timeout,
                                                 nodelay=config.SOCK_NODELAY,
                                                 sslContext=sslContext)
                 try:
@@ -433,6 +496,10 @@ class Proxy(object):
             try:
                 self.__pyroCreateConnection()
                 return
+            except errors.CallTimeoutError:
+                # the call budget ran out, retrying (and the 2 second sleeps)
+                # must not extend the call past its original deadline
+                raise
             except errors.CommunicationError:
                 tries -= 1
                 if tries:
@@ -515,8 +582,20 @@ class _RemoteMethod(object):
         for attempt in range(self.__max_retries + 1):
             try:
                 return self.__send(self.__name, args, kwargs)
-            except (errors.ConnectionClosedError, errors.TimeoutError):
-                # only retry for recoverable network errors
+            except errors.CallTimeoutError:
+                # the call's own deadline was reached before anything was sent,
+                # retrying cannot help and would start work past the deadline
+                raise
+            except (errors.ConnectionClosedError, errors.TimeoutError) as network_error:
+                # only retry for recoverable network errors, and only while the
+                # current call still has time left on its deadline
+                try:
+                    current_context.remaining()
+                except errors.CallTimeoutError:
+                    # budget exhausted: don't retry, keep the original exception.
+                    # A TimeoutError here means the request was sent but not
+                    # acknowledged, which must not be reported as a local timeout.
+                    raise network_error
                 if attempt >= self.__max_retries:
                     # last attempt, raise the exception
                     raise

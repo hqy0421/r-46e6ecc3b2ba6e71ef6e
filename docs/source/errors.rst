@@ -14,6 +14,12 @@ Pyro's exception classes can be found in :mod:`Pyro5.errors`.
 They are used by Pyro itself if something went wrong inside Pyro itself or related to something Pyro was doing.
 All errors are of type ``PyroError`` or a subclass thereof.
 
+Two timeout-related communication errors are worth distinguishing (see :ref:`call deadlines <index:deadlines>`
+for the full picture). ``CallTimeoutError`` means the call's deadline was reached while still
+waiting locally, so the request was never sent and no remote work was started. ``TimeoutError``
+means the request was already sent but no acknowledgement or reply arrived in time, so it is
+unknown whether the remote side processed it.
+
 .. index:: remote errors
 
 Remote exceptions

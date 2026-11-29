@@ -2,6 +2,25 @@
 Change Log
 **********
 
+**Pyro 5.18 (unreleased)**
+
+- Added call deadline propagation: a deadline set via ``current_context.set_deadline()`` now
+  bounds the whole call including nested server-to-server calls, reconnects and retries. The
+  remaining budget is passed over the wire in a new ``DEAD`` annotation and re-based onto the
+  local clock of each hop; each network operation uses the shortest of the proxy timeout and
+  the remaining budget.
+- Added ``Pyro5.errors.CallTimeoutError`` to distinguish a deadline reached before the request
+  was sent (no remote work started, not retried) from the existing ``TimeoutError`` (request
+  sent but no acknowledgement received).
+- The call context is now reset at the start of every inbound request and independent outbound
+  request and after each request completes, so a propagated deadline or other request-scoped
+  state cannot leak into a later request after a cancellation or exception.
+- A deadline that tightens the server-side socket timeout for a request no longer leaks that
+  shorter timeout into the next request on the same reused connection; the socket timeout is
+  restored to its configured default when the request finishes.
+- Older clients that don't send a deadline annotation, and calls without an explicit deadline,
+  continue to use their own configured timeout unchanged.
+
 **Pyro 5.17**
 
 - Fixed slow ``locate_ns()`` on Windows: skipped reverse DNS lookup of 127.0.1.1 which caused 5+ second delays due to DNS timeout.
